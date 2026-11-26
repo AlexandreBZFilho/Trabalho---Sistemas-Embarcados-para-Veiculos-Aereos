@@ -39,6 +39,14 @@ int pid_max_yaw = 400;                     //Maximum output of the PID-controlle
 boolean auto_level = true;                 //Auto level on (true) or off (false)
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//Constantes de tempo e escala
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+#define LOOP_PERIOD_US          4000                                        //Periodo do loop principal (250Hz)
+#define GYRO_LSB_PER_DPS        65.5                                        //MPU-6050 em 500dps: 65.5 LSB = 1 grau/s
+#define GYRO_ANGLE_FACTOR       (LOOP_PERIOD_US / 1000000.0 / GYRO_LSB_PER_DPS) //0.0000611 (graus por LSB por ciclo)
+#define GYRO_ANGLE_FACTOR_RAD   (GYRO_ANGLE_FACTOR * PI / 180.0)            //0.000001066 (mesmo fator em radianos)
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //Declaring global variables
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 byte last_channel_1, last_channel_2, last_channel_3, last_channel_4;
@@ -55,7 +63,7 @@ int acc_axis[4], gyro_axis[4];
 float roll_level_adjust, pitch_level_adjust;
 
 long acc_x, acc_y, acc_z, acc_total_vector;
-unsigned long timer_channel_1, timer_channel_2, timer_channel_3, timer_channel_4, esc_timer, esc_loop_timer;
+unsigned long esc_loop_timer;
 unsigned long timer_1, timer_2, timer_3, timer_4, current_time;
 unsigned long loop_timer;
 double gyro_pitch, gyro_roll, gyro_yaw;
@@ -80,6 +88,7 @@ void setup(){
   Wire.begin();                                                             //Start the I2C as master.
 
   TWBR = 12;                                                                //Set the I2C clock speed to 400kHz.
+  Wire.setWireTimeout(3000, true);                                          //Timeout de 3ms no I2C para nao travar o loop.
 
   //Arduino (Atmega) pins default to inputs, so they don't need to be explicitly declared as inputs.
   DDRD |= B11110000;                                                        //Configure digital poort 4, 5, 6 and 7 as output.
@@ -93,7 +102,11 @@ void setup(){
 
   //The flight controller needs the MPU-6050 with gyro and accelerometer
   //If setup is completed without MPU-6050 stop the flight controller program  
-  if(eeprom_data[31] == 2 || eeprom_data[31] == 3)delay(10);
+  //O original usava if(...)delay(10), que nao parava nada. Agora fica preso piscando o LED.
+  while(eeprom_data[31] != 1){
+    digitalWrite(12, !digitalRead(12));
+    delay(250);
+  }
 
   set_gyro_registers();                                                     //Set the specific gyro registers.
 
@@ -164,19 +177,19 @@ void setup(){
 void loop(){
 
   //65.5 = 1 deg/sec (check the datasheet of the MPU-6050 for more information).
-  gyro_roll_input = (gyro_roll_input * 0.7) + ((gyro_roll / 65.5) * 0.3);   //Gyro pid input is deg/sec.
-  gyro_pitch_input = (gyro_pitch_input * 0.7) + ((gyro_pitch / 65.5) * 0.3);//Gyro pid input is deg/sec.
-  gyro_yaw_input = (gyro_yaw_input * 0.7) + ((gyro_yaw / 65.5) * 0.3);      //Gyro pid input is deg/sec.
+  gyro_roll_input = (gyro_roll_input * 0.7) + ((gyro_roll / GYRO_LSB_PER_DPS) * 0.3);   //Gyro pid input is deg/sec.
+  gyro_pitch_input = (gyro_pitch_input * 0.7) + ((gyro_pitch / GYRO_LSB_PER_DPS) * 0.3);//Gyro pid input is deg/sec.
+  gyro_yaw_input = (gyro_yaw_input * 0.7) + ((gyro_yaw / GYRO_LSB_PER_DPS) * 0.3);      //Gyro pid input is deg/sec.
 
 
   //Gyro angle calculations
-  //0.0000611 = 1 / (250Hz / 65.5)
-  angle_pitch += gyro_pitch * 0.0000611;                                    //Calculate the traveled pitch angle and add this to the angle_pitch variable.
-  angle_roll += gyro_roll * 0.0000611;                                      //Calculate the traveled roll angle and add this to the angle_roll variable.
+  //GYRO_ANGLE_FACTOR = 1 / (250Hz * 65.5) = 0.0000611
+  angle_pitch += gyro_pitch * GYRO_ANGLE_FACTOR;                            //Calculate the traveled pitch angle and add this to the angle_pitch variable.
+  angle_roll += gyro_roll * GYRO_ANGLE_FACTOR;                              //Calculate the traveled roll angle and add this to the angle_roll variable.
 
-  //0.000001066 = 0.0000611 * (3.142(PI) / 180degr) The Arduino sin function is in radians
-  angle_pitch -= angle_roll * sin(gyro_yaw * 0.000001066);                  //If the IMU has yawed transfer the roll angle to the pitch angel.
-  angle_roll += angle_pitch * sin(gyro_yaw * 0.000001066);                  //If the IMU has yawed transfer the pitch angle to the roll angel.
+  //GYRO_ANGLE_FACTOR_RAD = 0.0000611 * (PI / 180) The Arduino sin function is in radians
+  angle_pitch -= angle_roll * sin(gyro_yaw * GYRO_ANGLE_FACTOR_RAD);        //If the IMU has yawed transfer the roll angle to the pitch angel.
+  angle_roll += angle_pitch * sin(gyro_yaw * GYRO_ANGLE_FACTOR_RAD);        //If the IMU has yawed transfer the pitch angle to the roll angel.
 
   //Accelerometer angle calculations
   acc_total_vector = sqrt((acc_x*acc_x)+(acc_y*acc_y)+(acc_z*acc_z));       //Calculate the total accelerometer vector.
@@ -312,29 +325,27 @@ void loop(){
   //the Q&A page: 
   //! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! !
     
-  if(micros() - loop_timer > 4050)digitalWrite(12, HIGH);                   //Turn on the LED if the loop time exceeds 4050us.
+  if(micros() - loop_timer > LOOP_PERIOD_US + 50)digitalWrite(12, HIGH);    //Turn on the LED if the loop time exceeds 4050us.
   
   //All the information for controlling the motor's is available.
   //The refresh rate is 250Hz. That means the esc's need there pulse every 4ms.
-  while(micros() - loop_timer < 4000);                                      //We wait until 4000us are passed.
+  while(micros() - loop_timer < LOOP_PERIOD_US);                            //We wait until 4000us are passed.
   loop_timer = micros();                                                    //Set the timer for the next loop.
 
   PORTD |= B11110000;                                                       //Set digital outputs 4,5,6 and 7 high.
-  timer_channel_1 = esc_1 + loop_timer;                                     //Calculate the time of the faling edge of the esc-1 pulse.
-  timer_channel_2 = esc_2 + loop_timer;                                     //Calculate the time of the faling edge of the esc-2 pulse.
-  timer_channel_3 = esc_3 + loop_timer;                                     //Calculate the time of the faling edge of the esc-3 pulse.
-  timer_channel_4 = esc_4 + loop_timer;                                     //Calculate the time of the faling edge of the esc-4 pulse.
   
   //There is always 1000us of spare time. So let's do something usefull that is very time consuming.
   //Get the current gyro and receiver data and scale it to degrees per second for the pid calculations.
   gyro_signalen();
 
+  //Compara o tempo decorrido desde a borda de subida (subtracao unsigned) em vez do instante
+  //absoluto. Assim o pulso continua certo quando o micros() estoura (a cada ~71 minutos).
   while(PORTD >= 16){                                                       //Stay in this loop until output 4,5,6 and 7 are low.
-    esc_loop_timer = micros();                                              //Read the current time.
-    if(timer_channel_1 <= esc_loop_timer)PORTD &= B11101111;                //Set digital output 4 to low if the time is expired.
-    if(timer_channel_2 <= esc_loop_timer)PORTD &= B11011111;                //Set digital output 5 to low if the time is expired.
-    if(timer_channel_3 <= esc_loop_timer)PORTD &= B10111111;                //Set digital output 6 to low if the time is expired.
-    if(timer_channel_4 <= esc_loop_timer)PORTD &= B01111111;                //Set digital output 7 to low if the time is expired.
+    esc_loop_timer = micros() - loop_timer;                                 //Tempo desde o inicio do pulso.
+    if(esc_loop_timer >= (unsigned int)esc_1)PORTD &= B11101111;            //Set digital output 4 to low if the time is expired.
+    if(esc_loop_timer >= (unsigned int)esc_2)PORTD &= B11011111;            //Set digital output 5 to low if the time is expired.
+    if(esc_loop_timer >= (unsigned int)esc_3)PORTD &= B10111111;            //Set digital output 6 to low if the time is expired.
+    if(esc_loop_timer >= (unsigned int)esc_4)PORTD &= B01111111;            //Set digital output 7 to low if the time is expired.
   }
 }
 
@@ -399,30 +410,34 @@ void gyro_signalen(){
   //Read the MPU-6050
   if(eeprom_data[31] == 1){
     Wire.beginTransmission(gyro_address);                                   //Start communication with the gyro.
-    Wire.write(0x3B);                                                       //Start reading @ register 43h and auto increment with every read.
+    Wire.write(0x3B);                                                       //Start reading @ register 3Bh and auto increment with every read.
     Wire.endTransmission();                                                 //End the transmission.
-    Wire.requestFrom(gyro_address,14);                                      //Request 14 bytes from the gyro.
-    
-    receiver_input_channel_1 = convert_receiver_channel(1);                 //Convert the actual receiver signals for pitch to the standard 1000 - 2000us.
-    receiver_input_channel_2 = convert_receiver_channel(2);                 //Convert the actual receiver signals for roll to the standard 1000 - 2000us.
-    receiver_input_channel_3 = convert_receiver_channel(3);                 //Convert the actual receiver signals for throttle to the standard 1000 - 2000us.
-    receiver_input_channel_4 = convert_receiver_channel(4);                 //Convert the actual receiver signals for yaw to the standard 1000 - 2000us.
-    
-    while(Wire.available() < 14);                                           //Wait until the 14 bytes are received.
-    acc_axis[1] = Wire.read()<<8|Wire.read();                               //Add the low and high byte to the acc_x variable.
-    acc_axis[2] = Wire.read()<<8|Wire.read();                               //Add the low and high byte to the acc_y variable.
-    acc_axis[3] = Wire.read()<<8|Wire.read();                               //Add the low and high byte to the acc_z variable.
-    temperature = Wire.read()<<8|Wire.read();                               //Add the low and high byte to the temperature variable.
-    gyro_axis[1] = Wire.read()<<8|Wire.read();                              //Read high and low part of the angular data.
-    gyro_axis[2] = Wire.read()<<8|Wire.read();                              //Read high and low part of the angular data.
-    gyro_axis[3] = Wire.read()<<8|Wire.read();                              //Read high and low part of the angular data.
+
+    //No AVR o requestFrom() ja e bloqueante e retorna quantos bytes chegaram. Se a leitura
+    //falhar (timeout), os valores anteriores sao mantidos e o LED de aviso acende.
+    if(Wire.requestFrom(gyro_address,14) == 14){                            //Request 14 bytes from the gyro.
+      acc_axis[1] = Wire.read()<<8|Wire.read();                             //Add the low and high byte to the acc_x variable.
+      acc_axis[2] = Wire.read()<<8|Wire.read();                             //Add the low and high byte to the acc_y variable.
+      acc_axis[3] = Wire.read()<<8|Wire.read();                             //Add the low and high byte to the acc_z variable.
+      temperature = Wire.read()<<8|Wire.read();                             //Add the low and high byte to the temperature variable.
+      gyro_axis[1] = Wire.read()<<8|Wire.read();                            //Read high and low part of the angular data.
+      gyro_axis[2] = Wire.read()<<8|Wire.read();                            //Read high and low part of the angular data.
+      gyro_axis[3] = Wire.read()<<8|Wire.read();                            //Read high and low part of the angular data.
+
+      //A compensacao fica aqui dentro para nao ser subtraida duas vezes de um valor antigo.
+      if(cal_int == 2000){
+        gyro_axis[1] -= gyro_axis_cal[1];                                   //Only compensate after the calibration.
+        gyro_axis[2] -= gyro_axis_cal[2];                                   //Only compensate after the calibration.
+        gyro_axis[3] -= gyro_axis_cal[3];                                   //Only compensate after the calibration.
+      }
+    }
+    else digitalWrite(12, HIGH);
   }
 
-  if(cal_int == 2000){
-    gyro_axis[1] -= gyro_axis_cal[1];                                       //Only compensate after the calibration.
-    gyro_axis[2] -= gyro_axis_cal[2];                                       //Only compensate after the calibration.
-    gyro_axis[3] -= gyro_axis_cal[3];                                       //Only compensate after the calibration.
-  }
+  receiver_input_channel_1 = convert_receiver_channel(1);                   //Convert the actual receiver signals for pitch to the standard 1000 - 2000us.
+  receiver_input_channel_2 = convert_receiver_channel(2);                   //Convert the actual receiver signals for roll to the standard 1000 - 2000us.
+  receiver_input_channel_3 = convert_receiver_channel(3);                   //Convert the actual receiver signals for throttle to the standard 1000 - 2000us.
+  receiver_input_channel_4 = convert_receiver_channel(4);                   //Convert the actual receiver signals for yaw to the standard 1000 - 2000us.
   gyro_roll = gyro_axis[eeprom_data[28] & 0b00000011];                      //Set gyro_roll to the correct axis that was stored in the EEPROM.
   if(eeprom_data[28] & 0b10000000)gyro_roll *= -1;                          //Invert gyro_roll if the MSB of EEPROM bit 28 is set.
   gyro_pitch = gyro_axis[eeprom_data[29] & 0b00000011];                     //Set gyro_pitch to the correct axis that was stored in the EEPROM.
@@ -527,7 +542,7 @@ void set_gyro_registers(){
     Wire.endTransmission();                                                    //End the transmission with the gyro
 
     Wire.beginTransmission(gyro_address);                                      //Start communication with the address found during search.
-    Wire.write(0x1C);                                                          //We want to write to the ACCEL_CONFIG register (1A hex)
+    Wire.write(0x1C);                                                          //We want to write to the ACCEL_CONFIG register (1C hex)
     Wire.write(0x10);                                                          //Set the register bits as 00010000 (+/- 8g full scale range)
     Wire.endTransmission();                                                    //End the transmission with the gyro
 
@@ -535,9 +550,8 @@ void set_gyro_registers(){
     Wire.beginTransmission(gyro_address);                                      //Start communication with the address found during search
     Wire.write(0x1B);                                                          //Start reading @ register 0x1B
     Wire.endTransmission();                                                    //End the transmission
-    Wire.requestFrom(gyro_address, 1);                                         //Request 1 bytes from the gyro
-    while(Wire.available() < 1);                                               //Wait until the 6 bytes are received
-    if(Wire.read() != 0x08){                                                   //Check if the value is 0x08
+    //Se o sensor nao responder, requestFrom() retorna 0 e o programa para com o LED aceso.
+    if(Wire.requestFrom(gyro_address, 1) != 1 || Wire.read() != 0x08){        //Check if the value is 0x08
       digitalWrite(12,HIGH);                                                   //Turn on the warning led
       while(1)delay(10);                                                       //Stay in this loop for ever
     }
