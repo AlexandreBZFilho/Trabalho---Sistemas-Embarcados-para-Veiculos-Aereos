@@ -488,8 +488,9 @@ void gyro_signalen(){
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //Duas mudancas em relacao ao original:
 //1) O termo D usa a variacao da medida (gyro) e nao do erro. Como erro = medida - setpoint, a
-//   derivada do erro tem um pico sempre que o setpoint muda de uma vez (stick saindo da banda
-//   morta, por exemplo). Derivando so a medida esse pico ("derivative kick") nao aparece e o
+//   derivada do erro tem um pico sempre que o setpoint muda de uma vez (o receptor so atualiza
+//   a cada ~20ms, entao o setpoint muda em degraus). Derivando so a medida esse pico
+//   ("derivative kick") nao aparece e o
 //   amortecimento do drone continua o mesmo.
 //2) Com o acelerador baixo (drone no chao) o integrador nao acumula. Num chao inclinado o
 //   erro nunca zera e o termo I crescia ate o limite, fazendo o drone tombar na decolagem.
