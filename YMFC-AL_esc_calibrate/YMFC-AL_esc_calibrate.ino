@@ -41,11 +41,11 @@ boolean new_function_request,first_angle;
 volatile int receiver_input_channel_1, receiver_input_channel_2, receiver_input_channel_3, receiver_input_channel_4;
 int esc_1, esc_2, esc_3, esc_4;
 int counter_channel_1, counter_channel_2, counter_channel_3, counter_channel_4;
-int receiver_input[5];
+volatile int receiver_input[5];                                              //Escrito na ISR, por isso volatile.
 int loop_counter, gyro_address, vibration_counter;
 int temperature;
 long acc_x, acc_y, acc_z, acc_total_vector[20], acc_av_vector, vibration_total_result;
-unsigned long timer_channel_1, timer_channel_2, timer_channel_3, timer_channel_4, esc_timer, esc_loop_timer;
+unsigned long esc_loop_timer;
 unsigned long zero_timer, timer_1, timer_2, timer_3, timer_4, current_time;
 
 int acc_axis[4], gyro_axis[4];
@@ -90,7 +90,7 @@ void setup(){
 
 //Main program loop
 void loop(){
-  while(zero_timer + 4000 > micros());                                                  //Start the pulse after 4000 micro seconds.
+  while(micros() - zero_timer < 4000);                                                  //Start the pulse after 4000 micro seconds.
   zero_timer = micros();                                                                //Reset the zero timer.
 
   if(Serial.available() > 0){
@@ -278,8 +278,9 @@ void loop(){
       acc_total_vector[0] = sqrt((acc_x*acc_x)+(acc_y*acc_y)+(acc_z*acc_z));           //Calculate the total accelerometer vector.
 
       //57.296 = 1 / (3.142 / 180) The Arduino asin function is in radians
-      angle_pitch_acc = asin((float)acc_y/acc_total_vector[0])* 57.296;                //Calculate the pitch angle.
-      angle_roll_acc = asin((float)acc_x/acc_total_vector[0])* -57.296;                //Calculate the roll angle.
+      //Mesma protecao do controlador de voo: asin() de valor maior que 1 da NaN.
+      if(abs(acc_y) < acc_total_vector[0])angle_pitch_acc = asin((float)acc_y/acc_total_vector[0])* 57.296;
+      if(abs(acc_x) < acc_total_vector[0])angle_roll_acc = asin((float)acc_x/acc_total_vector[0])* -57.296;
       
       if(!first_angle){
         angle_pitch = angle_pitch_acc;                                                 //Set the pitch angle to the accelerometer angle.
@@ -379,7 +380,9 @@ int convert_receiver_channel(byte function){
   if(eeprom_data[function + 23] & 0b10000000)reverse = 1;                      //Reverse channel when most significant bit is set
   else reverse = 0;                                                            //If the most significant is not set there is no reverse
 
+  noInterrupts();                                                              //Copia atomica, a ISR escreve nesse valor.
   actual = receiver_input[channel];                                            //Read the actual receiver value for the corresponding function
+  interrupts();
   low = (eeprom_data[channel * 2 + 15] << 8) | eeprom_data[channel * 2 + 14];  //Store the low value for the specific receiver input channel
   center = (eeprom_data[channel * 2 - 1] << 8) | eeprom_data[channel * 2 - 2]; //Store the center value for the specific receiver input channel
   high = (eeprom_data[channel * 2 + 7] << 8) | eeprom_data[channel * 2 + 6];   //Store the high value for the specific receiver input channel
@@ -428,20 +431,18 @@ void print_signals(){
   Serial.println(receiver_input_channel_4);
 }
 
+//Mesma correcao do controlador de voo: compara o tempo decorrido em vez do instante absoluto,
+//para o pulso nao sair errado quando o micros() estoura.
 void esc_pulse_output(){
   zero_timer = micros();
   PORTD |= B11110000;                                            //Set port 4, 5, 6 and 7 high at once
-  timer_channel_1 = esc_1 + zero_timer;                          //Calculate the time when digital port 4 is set low.
-  timer_channel_2 = esc_2 + zero_timer;                          //Calculate the time when digital port 5 is set low.
-  timer_channel_3 = esc_3 + zero_timer;                          //Calculate the time when digital port 6 is set low.
-  timer_channel_4 = esc_4 + zero_timer;                          //Calculate the time when digital port 7 is set low.
 
   while(PORTD >= 16){                                            //Execute the loop until digital port 4 to 7 is low.
-    esc_loop_timer = micros();                                   //Check the current time.
-    if(timer_channel_1 <= esc_loop_timer)PORTD &= B11101111;     //When the delay time is expired, digital port 4 is set low.
-    if(timer_channel_2 <= esc_loop_timer)PORTD &= B11011111;     //When the delay time is expired, digital port 5 is set low.
-    if(timer_channel_3 <= esc_loop_timer)PORTD &= B10111111;     //When the delay time is expired, digital port 6 is set low.
-    if(timer_channel_4 <= esc_loop_timer)PORTD &= B01111111;     //When the delay time is expired, digital port 7 is set low.
+    esc_loop_timer = micros() - zero_timer;                      //Tempo desde o inicio do pulso.
+    if(esc_loop_timer >= (unsigned int)esc_1)PORTD &= B11101111; //When the delay time is expired, digital port 4 is set low.
+    if(esc_loop_timer >= (unsigned int)esc_2)PORTD &= B11011111; //When the delay time is expired, digital port 5 is set low.
+    if(esc_loop_timer >= (unsigned int)esc_3)PORTD &= B10111111; //When the delay time is expired, digital port 6 is set low.
+    if(esc_loop_timer >= (unsigned int)esc_4)PORTD &= B01111111; //When the delay time is expired, digital port 7 is set low.
   }
 }
 
