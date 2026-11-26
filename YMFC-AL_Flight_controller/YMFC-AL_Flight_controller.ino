@@ -56,6 +56,8 @@ boolean auto_level = true;                 //Auto level on (true) or off (false)
 #define FAILSAFE_RAMP_LOOPS     4                                           //Desce 1us a cada 4 ciclos (~62us/s)
 #define FAILSAFE_DISARM         1100                                        //Desarma quando o acelerador chega aqui
 
+#define PID_I_THROTTLE_MIN      1100                                        //Abaixo disso o integrador fica congelado
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //Declaring global variables
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -80,9 +82,9 @@ unsigned long loop_timer;
 double gyro_pitch, gyro_roll, gyro_yaw;
 double gyro_axis_cal[4];
 float pid_error_temp;
-float pid_i_mem_roll, pid_roll_setpoint, gyro_roll_input, pid_output_roll, pid_last_roll_d_error;
-float pid_i_mem_pitch, pid_pitch_setpoint, gyro_pitch_input, pid_output_pitch, pid_last_pitch_d_error;
-float pid_i_mem_yaw, pid_yaw_setpoint, gyro_yaw_input, pid_output_yaw, pid_last_yaw_d_error;
+float pid_i_mem_roll, pid_roll_setpoint, gyro_roll_input, pid_output_roll, pid_last_roll_input;
+float pid_i_mem_pitch, pid_pitch_setpoint, gyro_pitch_input, pid_output_pitch, pid_last_pitch_input;
+float pid_i_mem_yaw, pid_yaw_setpoint, gyro_yaw_input, pid_output_yaw, pid_last_yaw_input;
 float angle_roll_acc, angle_pitch_acc, angle_pitch, angle_roll;
 boolean gyro_angles_set;
 boolean failsafe_active;
@@ -245,11 +247,11 @@ void loop(){
 
     //Reset the PID controllers for a bumpless start.
     pid_i_mem_roll = 0;
-    pid_last_roll_d_error = 0;
+    pid_last_roll_input = gyro_roll_input;
     pid_i_mem_pitch = 0;
-    pid_last_pitch_d_error = 0;
+    pid_last_pitch_input = gyro_pitch_input;
     pid_i_mem_yaw = 0;
-    pid_last_yaw_d_error = 0;
+    pid_last_yaw_input = gyro_yaw_input;
   }
   //Stopping the motors: throttle low and yaw right.
   if(start == 2 && receiver_input_channel_3 < 1050 && receiver_input_channel_4 > 1950)start = 0;
@@ -484,42 +486,51 @@ void gyro_signalen(){
 //The PID controllers are explained in part 5 of the YMFC-3D video session:
 //https://youtu.be/JBvnB0279-Q 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//Duas mudancas em relacao ao original:
+//1) O termo D usa a variacao da medida (gyro) e nao do erro. Como erro = medida - setpoint, a
+//   derivada do erro tem um pico sempre que o setpoint muda de uma vez (stick saindo da banda
+//   morta, por exemplo). Derivando so a medida esse pico ("derivative kick") nao aparece e o
+//   amortecimento do drone continua o mesmo.
+//2) Com o acelerador baixo (drone no chao) o integrador nao acumula. Num chao inclinado o
+//   erro nunca zera e o termo I crescia ate o limite, fazendo o drone tombar na decolagem.
 void calculate_pid(){
+  boolean integrate = receiver_input_channel_3 >= PID_I_THROTTLE_MIN;
+
   //Roll calculations
   pid_error_temp = gyro_roll_input - pid_roll_setpoint;
-  pid_i_mem_roll += pid_i_gain_roll * pid_error_temp;
+  if(integrate)pid_i_mem_roll += pid_i_gain_roll * pid_error_temp;
   if(pid_i_mem_roll > pid_max_roll)pid_i_mem_roll = pid_max_roll;
   else if(pid_i_mem_roll < pid_max_roll * -1)pid_i_mem_roll = pid_max_roll * -1;
 
-  pid_output_roll = pid_p_gain_roll * pid_error_temp + pid_i_mem_roll + pid_d_gain_roll * (pid_error_temp - pid_last_roll_d_error);
+  pid_output_roll = pid_p_gain_roll * pid_error_temp + pid_i_mem_roll + pid_d_gain_roll * (gyro_roll_input - pid_last_roll_input);
   if(pid_output_roll > pid_max_roll)pid_output_roll = pid_max_roll;
   else if(pid_output_roll < pid_max_roll * -1)pid_output_roll = pid_max_roll * -1;
 
-  pid_last_roll_d_error = pid_error_temp;
+  pid_last_roll_input = gyro_roll_input;
 
   //Pitch calculations
   pid_error_temp = gyro_pitch_input - pid_pitch_setpoint;
-  pid_i_mem_pitch += pid_i_gain_pitch * pid_error_temp;
+  if(integrate)pid_i_mem_pitch += pid_i_gain_pitch * pid_error_temp;
   if(pid_i_mem_pitch > pid_max_pitch)pid_i_mem_pitch = pid_max_pitch;
   else if(pid_i_mem_pitch < pid_max_pitch * -1)pid_i_mem_pitch = pid_max_pitch * -1;
 
-  pid_output_pitch = pid_p_gain_pitch * pid_error_temp + pid_i_mem_pitch + pid_d_gain_pitch * (pid_error_temp - pid_last_pitch_d_error);
+  pid_output_pitch = pid_p_gain_pitch * pid_error_temp + pid_i_mem_pitch + pid_d_gain_pitch * (gyro_pitch_input - pid_last_pitch_input);
   if(pid_output_pitch > pid_max_pitch)pid_output_pitch = pid_max_pitch;
   else if(pid_output_pitch < pid_max_pitch * -1)pid_output_pitch = pid_max_pitch * -1;
 
-  pid_last_pitch_d_error = pid_error_temp;
+  pid_last_pitch_input = gyro_pitch_input;
 
   //Yaw calculations
   pid_error_temp = gyro_yaw_input - pid_yaw_setpoint;
-  pid_i_mem_yaw += pid_i_gain_yaw * pid_error_temp;
+  if(integrate)pid_i_mem_yaw += pid_i_gain_yaw * pid_error_temp;
   if(pid_i_mem_yaw > pid_max_yaw)pid_i_mem_yaw = pid_max_yaw;
   else if(pid_i_mem_yaw < pid_max_yaw * -1)pid_i_mem_yaw = pid_max_yaw * -1;
 
-  pid_output_yaw = pid_p_gain_yaw * pid_error_temp + pid_i_mem_yaw + pid_d_gain_yaw * (pid_error_temp - pid_last_yaw_d_error);
+  pid_output_yaw = pid_p_gain_yaw * pid_error_temp + pid_i_mem_yaw + pid_d_gain_yaw * (gyro_yaw_input - pid_last_yaw_input);
   if(pid_output_yaw > pid_max_yaw)pid_output_yaw = pid_max_yaw;
   else if(pid_output_yaw < pid_max_yaw * -1)pid_output_yaw = pid_max_yaw * -1;
 
-  pid_last_yaw_d_error = pid_error_temp;
+  pid_last_yaw_input = gyro_yaw_input;
 }
 
 //This part converts the actual receiver signals to a standardized 1000 – 1500 – 2000 microsecond value.
