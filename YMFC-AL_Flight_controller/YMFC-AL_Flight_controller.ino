@@ -47,17 +47,28 @@ boolean auto_level = true;                 //Auto level on (true) or off (false)
 #define GYRO_ANGLE_FACTOR_RAD   (GYRO_ANGLE_FACTOR * PI / 180.0)            //0.000001066 (mesmo fator em radianos)
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//Receptor e failsafe
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+#define RX_PULSE_MIN            900                                         //Pulsos fora de 900-2100us sao descartados
+#define RX_PULSE_MAX            2100
+#define RX_TIMEOUT_US           100000UL                                    //100ms sem pulso valido = sinal perdido
+#define FAILSAFE_THROTTLE_MAX   1500                                        //Acelerador maximo usado no failsafe
+#define FAILSAFE_RAMP_LOOPS     4                                           //Desce 1us a cada 4 ciclos (~62us/s)
+#define FAILSAFE_DISARM         1100                                        //Desarma quando o acelerador chega aqui
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //Declaring global variables
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 byte last_channel_1, last_channel_2, last_channel_3, last_channel_4;
 byte eeprom_data[36];
 byte highByte, lowByte;
-volatile int receiver_input_channel_1, receiver_input_channel_2, receiver_input_channel_3, receiver_input_channel_4;
+int receiver_input_channel_1, receiver_input_channel_2, receiver_input_channel_3, receiver_input_channel_4;
 int counter_channel_1, counter_channel_2, counter_channel_3, counter_channel_4, loop_counter;
 int esc_1, esc_2, esc_3, esc_4;
 int throttle, battery_voltage;
 int cal_int, start, gyro_address;
-int receiver_input[5];
+volatile int receiver_input[5];                                             //Escrito na ISR, por isso volatile.
+volatile unsigned long receiver_last_pulse[5];                              //Instante do ultimo pulso valido de cada canal.
 int temperature;
 int acc_axis[4], gyro_axis[4];
 float roll_level_adjust, pitch_level_adjust;
@@ -74,6 +85,9 @@ float pid_i_mem_pitch, pid_pitch_setpoint, gyro_pitch_input, pid_output_pitch, p
 float pid_i_mem_yaw, pid_yaw_setpoint, gyro_yaw_input, pid_output_yaw, pid_last_yaw_d_error;
 float angle_roll_acc, angle_pitch_acc, angle_pitch, angle_roll;
 boolean gyro_angles_set;
+boolean failsafe_active;
+int failsafe_throttle;
+byte failsafe_counter;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //Setup routine
@@ -217,10 +231,12 @@ void loop(){
   }
 
 
+  check_failsafe();                                                         //Substitui os comandos do radio se o sinal sumiu.
+
   //For starting the motors: throttle low and yaw left (step 1).
-  if(receiver_input_channel_3 < 1050 && receiver_input_channel_4 < 1050)start = 1;
+  if(!failsafe_active && receiver_input_channel_3 < 1050 && receiver_input_channel_4 < 1050)start = 1;
   //When yaw stick is back in the center position start the motors (step 2).
-  if(start == 1 && receiver_input_channel_3 < 1050 && receiver_input_channel_4 > 1450){
+  if(!failsafe_active && start == 1 && receiver_input_channel_3 < 1050 && receiver_input_channel_4 > 1450){
     start = 2;
 
     angle_pitch = angle_pitch_acc;                                          //Set the gyro pitch angle equal to the accelerometer pitch angle when the quadcopter is started.
@@ -349,8 +365,17 @@ void loop(){
   }
 }
 
+//Chamada dentro da ISR. Pulsos fora da faixa (ruido, mau contato) sao ignorados e so os
+//validos atualizam o instante do ultimo pulso, que e usado pelo failsafe.
+inline void store_receiver_pulse(byte channel, unsigned long pulse){
+  if(pulse > RX_PULSE_MIN && pulse < RX_PULSE_MAX){
+    receiver_input[channel] = pulse;
+    receiver_last_pulse[channel] = current_time;
+  }
+}
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-//This routine is called every time input 8, 9, 10 or 11 changed state. This is used to read the receiver signals. 
+//This routine is called every time input 8, 9, 10 or 11 changed state. This is used to read the receiver signals.
 //More information about this subroutine can be found in this video:
 //https://youtu.be/bENjl1KQbvo
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -365,7 +390,7 @@ ISR(PCINT0_vect){
   }
   else if(last_channel_1 == 1){                                             //Input 8 is not high and changed from 1 to 0.
     last_channel_1 = 0;                                                     //Remember current input state.
-    receiver_input[1] = current_time - timer_1;                             //Channel 1 is current_time - timer_1.
+    store_receiver_pulse(1, current_time - timer_1);                        //Channel 1 is current_time - timer_1.
   }
   //Channel 2=========================================
   if(PINB & B00000010 ){                                                    //Is input 9 high?
@@ -376,7 +401,7 @@ ISR(PCINT0_vect){
   }
   else if(last_channel_2 == 1){                                             //Input 9 is not high and changed from 1 to 0.
     last_channel_2 = 0;                                                     //Remember current input state.
-    receiver_input[2] = current_time - timer_2;                             //Channel 2 is current_time - timer_2.
+    store_receiver_pulse(2, current_time - timer_2);                        //Channel 2 is current_time - timer_2.
   }
   //Channel 3=========================================
   if(PINB & B00000100 ){                                                    //Is input 10 high?
@@ -387,7 +412,7 @@ ISR(PCINT0_vect){
   }
   else if(last_channel_3 == 1){                                             //Input 10 is not high and changed from 1 to 0.
     last_channel_3 = 0;                                                     //Remember current input state.
-    receiver_input[3] = current_time - timer_3;                             //Channel 3 is current_time - timer_3.
+    store_receiver_pulse(3, current_time - timer_3);                        //Channel 3 is current_time - timer_3.
 
   }
   //Channel 4=========================================
@@ -399,7 +424,7 @@ ISR(PCINT0_vect){
   }
   else if(last_channel_4 == 1){                                             //Input 11 is not high and changed from 1 to 0.
     last_channel_4 = 0;                                                     //Remember current input state.
-    receiver_input[4] = current_time - timer_4;                             //Channel 4 is current_time - timer_4.
+    store_receiver_pulse(4, current_time - timer_4);                        //Channel 4 is current_time - timer_4.
   }
 }
 
@@ -508,7 +533,11 @@ int convert_receiver_channel(byte function){
   if(eeprom_data[function + 23] & 0b10000000)reverse = 1;                      //Reverse channel when most significant bit is set
   else reverse = 0;                                                            //If the most significant is not set there is no reverse
 
+  //receiver_input tem 2 bytes e e escrito na ISR. Sem desligar as interrupcoes a ISR pode
+  //rodar no meio da copia e o valor lido mistura o byte de um pulso com o de outro.
+  noInterrupts();
   actual = receiver_input[channel];                                            //Read the actual receiver value for the corresponding function
+  interrupts();
   low = (eeprom_data[channel * 2 + 15] << 8) | eeprom_data[channel * 2 + 14];  //Store the low value for the specific receiver input channel
   center = (eeprom_data[channel * 2 - 1] << 8) | eeprom_data[channel * 2 - 2]; //Store the center value for the specific receiver input channel
   high = (eeprom_data[channel * 2 + 7] << 8) | eeprom_data[channel * 2 + 6];   //Store the high value for the specific receiver input channel
@@ -526,6 +555,47 @@ int convert_receiver_channel(byte function){
     else return 1500 + difference;                                             //If the channel is not reversed
   }
   else return 1500;
+}
+
+//Failsafe: se algum canal ficar RX_TIMEOUT_US sem pulso valido, roll, pitch e yaw vao para o
+//centro (o auto level mantem o drone nivelado) e o acelerador desce devagar ate desarmar.
+//Se o sinal voltar, o controle volta para o radio.
+void check_failsafe(){
+  byte ch;
+  unsigned long last_pulse;
+  boolean lost = false;
+
+  for(ch = 1; ch <= 4; ch++){
+    noInterrupts();
+    last_pulse = receiver_last_pulse[ch];
+    interrupts();
+    if(micros() - last_pulse > RX_TIMEOUT_US)lost = true;
+  }
+
+  if(!lost){
+    failsafe_active = false;
+    return;
+  }
+
+  if(!failsafe_active){                                                        //Sinal acabou de cair.
+    failsafe_active = true;
+    failsafe_counter = 0;
+    failsafe_throttle = receiver_input_channel_3;                              //Parte do ultimo acelerador valido.
+    if(failsafe_throttle > FAILSAFE_THROTTLE_MAX)failsafe_throttle = FAILSAFE_THROTTLE_MAX;
+    if(start != 2)start = 0;                                                   //Nao deixa armar sem radio.
+  }
+
+  if(++failsafe_counter >= FAILSAFE_RAMP_LOOPS){
+    failsafe_counter = 0;
+    if(failsafe_throttle > 1000)failsafe_throttle--;
+  }
+  if(failsafe_throttle <= FAILSAFE_DISARM)start = 0;
+
+  receiver_input_channel_1 = 1500;
+  receiver_input_channel_2 = 1500;
+  receiver_input_channel_3 = failsafe_throttle;
+  receiver_input_channel_4 = 1500;
+  digitalWrite(12, HIGH);
 }
 
 void set_gyro_registers(){
